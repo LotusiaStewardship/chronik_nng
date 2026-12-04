@@ -181,3 +181,57 @@ pub fn parse_payload_prefix(
         .into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoinsuite_core::{
+        Network, OutPoint, Script, Sha256d, ShaRmd160, TxInput, TxOutput, UnhashedTx,
+    };
+    use bitcoinsuite_slp::RichTx;
+    use chronik_rocksdb::{split_marker_tx_output, SPLIT_MARKER_SCRIPT, SPLIT_MARKER_VALUE};
+    use pretty_assertions::assert_eq;
+    use prost::Message;
+
+    use crate::{convert::rich_tx_to_proto, proto};
+
+    #[test]
+    fn test_rich_tx_to_proto_preserves_split_marker() {
+        let tx = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([1; 32]),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 50_000,
+                    script: Script::p2pkh(&ShaRmd160::new([2; 20])),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+        let rich_tx = RichTx {
+            tx: tx.hashed(),
+            txid: Sha256d::new([9; 32]),
+            block: None,
+            slp_tx_data: None,
+            spent_coins: None,
+            spends: vec![None, None],
+            slp_burns: vec![None],
+            slp_error_msg: None,
+            time_first_seen: 1234,
+            network: Network::XPI,
+        };
+        let encoded = rich_tx_to_proto(rich_tx).encode_to_vec();
+        let decoded = proto::Tx::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.outputs.len(), 2);
+        assert_eq!(decoded.outputs[0].value, 50_000);
+        assert_eq!(decoded.outputs[1].value, SPLIT_MARKER_VALUE);
+        assert_eq!(decoded.outputs[1].output_script, SPLIT_MARKER_SCRIPT);
+        assert_eq!(decoded.outputs[1].spent_by, None);
+    }
+}

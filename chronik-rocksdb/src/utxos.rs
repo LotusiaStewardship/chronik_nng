@@ -12,8 +12,9 @@ use thiserror::Error;
 use zerocopy::{AsBytes, FromBytes, Unaligned, U32, U64};
 
 use crate::{
-    data::interpret_slice, outpoint_data::OutpointData, script_payload::script_payloads, Db,
-    OutpointEntry, PayloadPrefix, Timings, TxNum, TxReader, CF,
+    data::interpret_slice, is_coinbase_tx, is_split_marker_output_with_coinbase,
+    outpoint_data::OutpointData, script_payload::script_payloads, Db, OutpointEntry, PayloadPrefix,
+    Timings, TxNum, TxReader, CF,
 };
 
 pub const CF_UTXOS: &str = "utxos";
@@ -100,7 +101,11 @@ impl<'a> UtxosWriter<'a> {
         for (tx_idx, tx) in txs.iter().enumerate() {
             let txid = txids_fn(tx_idx);
             new_tx_nums.insert(txid.clone(), tx_num);
+            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
             for (out_idx, output) in tx.outputs.iter().enumerate() {
+                if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+                    continue;
+                }
                 for script_payload_state in script_payloads(&output.script) {
                     let script_payload = script_payload_state.payload.into_vec();
                     let outpoints = output_outpoints.entry(script_payload).or_insert(vec![]);
@@ -263,8 +268,12 @@ impl<'a> UtxosWriter<'a> {
             }
         }
         let mut tx_num = first_tx_num;
-        for tx in txs {
+        for (tx_idx, tx) in txs.iter().enumerate() {
+            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
             for (out_idx, output) in tx.outputs.iter().enumerate() {
+                if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+                    continue;
+                }
                 for script_payload in script_payloads(&output.script) {
                     let script_payload = script_payload.payload.into_vec();
                     update_map_or_db_entry(
@@ -663,6 +672,336 @@ mod test {
             .collect::<Vec<_>>();
         assert_eq!(value.as_ref(), entry_data.as_bytes());
         assert_ne!(value.as_ref(), &[]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_marker_exempt() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use bitcoinsuite_core::BitcoinCode;
+        use PayloadPrefix::*;
+
+        bitcoinsuite_error::install()?;
+        let tempdir = tempdir::TempDir::new("slp-indexer-rocks--utxos-split-marker")?;
+        let db = Db::open(tempdir.path())?;
+        let tx_writer = TxWriter::new(&db)?;
+        let utxo_writer = UtxosWriter::new(&db)?;
+        let utxo_reader = UtxosReader::new(&db)?;
+
+        let (script1, payload1) = (Script::p2pkh(&ShaRmd160::new([1; 20])), [1; 20]);
+        let (script2, payload2) = (Script::p2pkh(&ShaRmd160::new([2; 20])), [2; 20]);
+        let marker_key = [[P2PKH as u8].as_ref(), &SPLIT_MARKER_PKH].concat();
+
+        let coinbase_input = || TxInput {
+            prev_out: OutPoint {
+                txid: Sha256d::new([0; 32]),
+                out_idx: 0xffff_ffff,
+            },
+            ..Default::default()
+        };
+        let make_tx_entry = |txid: Sha256d, is_coinbase: bool| TxEntry {
+            txid,
+            data_pos: 0,
+            tx_size: 0,
+            undo_pos: 0,
+            undo_size: 0,
+            time_first_seen: 0,
+            is_coinbase,
+        };
+
+        // Block 0: coinbase creating a spendable P2PKH output
+        let txid0 = Sha256d::new([10; 32]);
+        let tx0 = UnhashedTx {
+            version: 1,
+            inputs: vec![coinbase_input()],
+            outputs: vec![TxOutput {
+                value: 100_000,
+                script: script1.clone(),
+            }],
+            lock_time: 0,
+        };
+
+        // Block 1: coinbase + non-coinbase tx carrying the ADR 004 split marker
+        let txid1_cb = Sha256d::new([11; 32]);
+        let tx1_cb = UnhashedTx {
+            version: 1,
+            inputs: vec![coinbase_input()],
+            outputs: vec![TxOutput {
+                value: 260_000_000,
+                script: script1.clone(),
+            }],
+            lock_time: 0,
+        };
+        let txid1 = Sha256d::new([12; 32]);
+        let tx1 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: txid0.clone(),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 99_000,
+                    script: script2.clone(),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+
+        // Raw wire round-trip preserves the -2 marker output verbatim
+        let mut raw_tx1 = tx1.ser();
+        let deser_tx1 = UnhashedTx::deser(&mut raw_tx1)?;
+        assert_eq!(deser_tx1, tx1);
+        assert_eq!(deser_tx1.outputs[1], split_marker_tx_output());
+
+        // Block 2: coinbase + second marker tx spending tx1:0
+        let txid2_cb = Sha256d::new([13; 32]);
+        let tx2_cb = UnhashedTx {
+            version: 1,
+            inputs: vec![coinbase_input()],
+            outputs: vec![TxOutput {
+                value: 260_000_000,
+                script: script1.clone(),
+            }],
+            lock_time: 0,
+        };
+        let txid2 = Sha256d::new([14; 32]);
+        let tx2 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: txid1.clone(),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 98_000,
+                    script: script1.clone(),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+
+        // Connect block 0
+        {
+            let mut batch = WriteBatch::default();
+            let block_txids = [txid0.clone()];
+            let block_txs = [tx0.clone()];
+            let input_tx_nums = fetch_input_tx_nums(&db, 0, |i| &block_txids[i], &block_txs)?;
+            utxo_writer.insert_block_txs(
+                &mut batch,
+                0,
+                |i| &block_txids[i],
+                &block_txs,
+                |_, _| unreachable!(),
+                &input_tx_nums,
+            )?;
+            tx_writer.insert_block_txs(
+                &mut batch,
+                &BlockTxs {
+                    txs: vec![make_tx_entry(txid0.clone(), true)],
+                    block_height: 0,
+                },
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        // Connect block 1 (marker tx)
+        let spent1 = [vec![TxOutput {
+            value: 100_000,
+            script: script1.clone(),
+        }]];
+        let block1_txids = [txid1_cb.clone(), txid1.clone()];
+        let block1_txs = [tx1_cb.clone(), tx1.clone()];
+        {
+            let mut batch = WriteBatch::default();
+            let input_tx_nums = fetch_input_tx_nums(&db, 1, |i| &block1_txids[i], &block1_txs)?;
+            utxo_writer.insert_block_txs(
+                &mut batch,
+                1,
+                |i| &block1_txids[i],
+                &block1_txs,
+                |tx_pos, input_idx| &spent1[tx_pos][input_idx],
+                &input_tx_nums,
+            )?;
+            tx_writer.insert_block_txs(
+                &mut batch,
+                &BlockTxs {
+                    txs: vec![
+                        make_tx_entry(txid1_cb.clone(), true),
+                        make_tx_entry(txid1.clone(), false),
+                    ],
+                    block_height: 1,
+                },
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        // Zero UTXOs and zero CF_UTXOS key for marker payload
+        assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        assert!(utxo_reader
+            .db
+            .get(utxo_reader.cf_utxos, &marker_key)?
+            .is_none());
+        // Normal outputs are indexed normally
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload2)?,
+            vec![UtxoEntry {
+                outpoint: OutpointEntry {
+                    tx_num: 2,
+                    out_idx: 0,
+                },
+                value: 99_000,
+                is_partial_script: false,
+            }]
+        );
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload1)?,
+            vec![UtxoEntry {
+                outpoint: OutpointEntry {
+                    tx_num: 1,
+                    out_idx: 0,
+                },
+                value: 260_000_000,
+                is_partial_script: false,
+            }]
+        );
+
+        // Connect block 2 (second marker tx)
+        let spent2 = [vec![TxOutput {
+            value: 99_000,
+            script: script2.clone(),
+        }]];
+        let block2_txids = [txid2_cb.clone(), txid2.clone()];
+        let block2_txs = [tx2_cb.clone(), tx2.clone()];
+        {
+            let mut batch = WriteBatch::default();
+            let input_tx_nums = fetch_input_tx_nums(&db, 3, |i| &block2_txids[i], &block2_txs)?;
+            utxo_writer.insert_block_txs(
+                &mut batch,
+                3,
+                |i| &block2_txids[i],
+                &block2_txs,
+                |tx_pos, input_idx| &spent2[tx_pos][input_idx],
+                &input_tx_nums,
+            )?;
+            tx_writer.insert_block_txs(
+                &mut batch,
+                &BlockTxs {
+                    txs: vec![
+                        make_tx_entry(txid2_cb.clone(), true),
+                        make_tx_entry(txid2.clone(), false),
+                    ],
+                    block_height: 2,
+                },
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        assert!(utxo_reader
+            .db
+            .get(utxo_reader.cf_utxos, &marker_key)?
+            .is_none());
+        assert_eq!(utxo_reader.utxos(P2PKH, &payload2)?, vec![]);
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload1)?,
+            vec![
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 1,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 3,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 4,
+                        out_idx: 0,
+                    },
+                    value: 98_000,
+                    is_partial_script: false,
+                },
+            ]
+        );
+
+        // Disconnect block 2
+        {
+            let mut batch = WriteBatch::default();
+            utxo_writer.delete_block_txs(
+                &mut batch,
+                3,
+                |i| &block2_txids[i],
+                &block2_txs,
+                |tx_pos, input_idx| &spent2[tx_pos][input_idx],
+            )?;
+            tx_writer.delete_block_txs(&mut batch, 2)?;
+            db.write_batch(batch)?;
+        }
+        assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        assert!(utxo_reader
+            .db
+            .get(utxo_reader.cf_utxos, &marker_key)?
+            .is_none());
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload2)?,
+            vec![UtxoEntry {
+                outpoint: OutpointEntry {
+                    tx_num: 2,
+                    out_idx: 0,
+                },
+                value: 99_000,
+                is_partial_script: false,
+            }]
+        );
+
+        // Disconnect block 1
+        {
+            let mut batch = WriteBatch::default();
+            utxo_writer.delete_block_txs(
+                &mut batch,
+                1,
+                |i| &block1_txids[i],
+                &block1_txs,
+                |tx_pos, input_idx| &spent1[tx_pos][input_idx],
+            )?;
+            tx_writer.delete_block_txs(&mut batch, 1)?;
+            db.write_batch(batch)?;
+        }
+        assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        assert!(utxo_reader
+            .db
+            .get(utxo_reader.cf_utxos, &marker_key)?
+            .is_none());
+        assert_eq!(utxo_reader.utxos(P2PKH, &payload2)?, vec![]);
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload1)?,
+            vec![UtxoEntry {
+                outpoint: OutpointEntry {
+                    tx_num: 0,
+                    out_idx: 0,
+                },
+                value: 100_000,
+                is_partial_script: false,
+            }]
+        );
+
         Ok(())
     }
 }

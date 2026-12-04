@@ -4,7 +4,10 @@ use byteorder::LE;
 use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch};
 use zerocopy::{AsBytes, FromBytes, Unaligned, I64, U64};
 
-use crate::{data::interpret, Block, BlockHeight, BlockHeightZC, BlockTxs, Db, CF};
+use crate::{
+    data::interpret, is_coinbase_tx, is_split_marker_output_with_coinbase, Block, BlockHeight,
+    BlockHeightZC, BlockTxs, Db, CF,
+};
 
 pub const CF_BLOCK_STATS: &str = "block_stats";
 
@@ -76,15 +79,32 @@ impl<'a> BlockStatsWriter<'a> {
         let mut sum_normal_output_sats = 0;
         let mut sum_coinbase_output_sats = 0;
         let mut sum_burned_sats = 0;
-        for tx in txs {
+        for (tx_idx, tx) in txs.iter().enumerate() {
+            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
+            // Exclude the ADR 004 split marker (-2 sats) from satoshi sums so
+            // sum_normal_output_sats and implied fees stay accurate. num_outputs
+            // still counts all wire outputs (consistent with OP_RETURN outputs
+            // and the outputs returned in proto::Block).
             sum_burned_sats += tx
                 .outputs
                 .iter()
-                .filter(|output| output.script.is_opreturn())
-                .map(|output| output.value)
+                .enumerate()
+                .filter(|&(out_idx, output)| {
+                    !is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase)
+                        && output.script.is_opreturn()
+                })
+                .map(|(_, output)| output.value)
                 .sum::<i64>();
-            let tx_output_sats = tx.outputs.iter().map(|output| output.value).sum::<i64>();
-            if tx.inputs[0].prev_out.is_coinbase() {
+            let tx_output_sats = tx
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|&(out_idx, _)| {
+                    !is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase)
+                })
+                .map(|(_, output)| output.value)
+                .sum::<i64>();
+            if is_coinbase {
                 sum_coinbase_output_sats += tx_output_sats;
             } else {
                 sum_normal_output_sats += tx_output_sats;
@@ -160,5 +180,165 @@ impl<'a> BlockStatsReader<'a> {
 
     fn cf_block_stats(&self) -> &CF {
         self.db.cf(CF_BLOCK_STATS).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoinsuite_core::{OutPoint, Script, Sha256d, ShaRmd160, TxInput, TxOutput, UnhashedTx};
+    use bitcoinsuite_error::Result;
+    use pretty_assertions::assert_eq;
+    use rocksdb::WriteBatch;
+
+    use crate::{
+        split_marker_tx_output, Block, BlockStats, BlockStatsReader, BlockStatsWriter, BlockTxs,
+        Db, TxEntry,
+    };
+
+    #[test]
+    fn test_block_stats_split_marker_exempt() -> Result<()> {
+        bitcoinsuite_error::install()?;
+        let tempdir = tempdir::TempDir::new("slp-indexer-rocks--block-stats-split-marker")?;
+        let db = Db::open(tempdir.path())?;
+        let writer = BlockStatsWriter::new(&db)?;
+        let reader = BlockStatsReader::new(&db)?;
+
+        let script1 = Script::p2pkh(&ShaRmd160::new([1; 20]));
+        let script2 = Script::p2pkh(&ShaRmd160::new([2; 20]));
+
+        let coinbase = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([0; 32]),
+                    out_idx: 0xffff_ffff,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 0,
+                    script: Script::opreturn(&[b"coinbase"]),
+                },
+                TxOutput {
+                    value: 260_000_000,
+                    script: script1.clone(),
+                },
+            ],
+            lock_time: 0,
+        };
+        let tx1 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([1; 32]),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 90_000,
+                    script: script1.clone(),
+                },
+                TxOutput {
+                    value: 5_000,
+                    script: Script::opreturn(&[b"burn"]),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+        let tx2 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([2; 32]),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 48_000,
+                    script: script2,
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+        let txs = vec![coinbase, tx1, tx2];
+        let spent_outputs = [
+            vec![TxOutput {
+                value: 100_000,
+                script: script1.clone(),
+            }],
+            vec![TxOutput {
+                value: 50_000,
+                script: script1,
+            }],
+        ];
+        let block = Block {
+            hash: Sha256d::new([9; 32]),
+            prev_hash: Sha256d::new([8; 32]),
+            height: 1,
+            n_bits: 0x1d00ffff,
+            timestamp: 1_796_849_400,
+            file_num: 0,
+            data_pos: 100,
+        };
+        let block_txs = BlockTxs {
+            block_height: 1,
+            txs: vec![
+                TxEntry {
+                    txid: Sha256d::new([10; 32]),
+                    data_pos: 180,
+                    tx_size: 120,
+                    is_coinbase: true,
+                    ..Default::default()
+                },
+                TxEntry {
+                    txid: Sha256d::new([11; 32]),
+                    data_pos: 300,
+                    tx_size: 250,
+                    is_coinbase: false,
+                    ..Default::default()
+                },
+                TxEntry {
+                    txid: Sha256d::new([12; 32]),
+                    data_pos: 550,
+                    tx_size: 220,
+                    is_coinbase: false,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let mut batch = WriteBatch::default();
+        writer.insert_block_txs(&mut batch, &block, &txs, &block_txs, |tx_pos, input_idx| {
+            &spent_outputs[tx_pos][input_idx]
+        })?;
+        db.write_batch(batch)?;
+
+        assert_eq!(
+            reader.by_height(1)?,
+            Some(BlockStats {
+                block_size: 80 + 120 + 250 + 220,
+                num_txs: 3,
+                num_inputs: 3,
+                num_outputs: 7,
+                sum_input_sats: 150_000,
+                sum_coinbase_output_sats: 260_000_000,
+                sum_normal_output_sats: 143_000,
+                sum_burned_sats: 5_000,
+            })
+        );
+
+        let mut batch = WriteBatch::default();
+        writer.delete_by_height(&mut batch, 1)?;
+        db.write_batch(batch)?;
+        assert_eq!(reader.by_height(1)?, None);
+
+        Ok(())
     }
 }

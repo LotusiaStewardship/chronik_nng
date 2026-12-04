@@ -8,6 +8,7 @@ use zerocopy::AsBytes;
 
 use crate::{
     data::interpret_slice,
+    is_coinbase_tx, is_split_marker_output_with_coinbase,
     merge_ops::{
         full_merge_ordered_list, partial_merge_ordered_list, PREFIX_DELETE, PREFIX_INSERT,
     },
@@ -135,7 +136,11 @@ fn prepare_tx_nums_by_payload<'b>(
     let mut payload_tx_nums = HashMap::<_, BTreeSet<TxNum>>::new();
     for (tx_idx, tx) in txs.iter().enumerate() {
         let tx_num = first_tx_num + tx_idx as u64;
-        for output in &tx.outputs {
+        let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
+        for (out_idx, output) in tx.outputs.iter().enumerate() {
+            if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+                continue;
+            }
             for script_payload in script_payloads(&output.script) {
                 let script_payload = script_payload.payload.into_vec();
                 let tx_nums = payload_tx_nums.entry(script_payload).or_default();
@@ -505,6 +510,112 @@ mod test {
             let entry_data = txs.iter().cloned().map(TxNumZC::new).collect::<Vec<_>>();
             assert_eq!(value.as_ref(), entry_data.as_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_marker_exempt() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use PayloadPrefix::*;
+
+        bitcoinsuite_error::install()?;
+        let tempdir = tempdir::TempDir::new("slp-indexer-rocks--scripts-split-marker")?;
+        let db = Db::open(tempdir.path())?;
+        let mut cache = ScriptTxsWriterCache::with_capacity(8);
+        let conf = ScriptTxsConf { page_size: 4 };
+        let script_txs_writer = ScriptTxsWriter::new(&db, conf.clone())?;
+        let script_txs_reader = ScriptTxsReader::new(&db, conf)?;
+
+        let (script1, payload1) = (Script::p2pkh(&ShaRmd160::new([1; 20])), [1; 20]);
+        let (script2, payload2) = (Script::p2pkh(&ShaRmd160::new([2; 20])), [2; 20]);
+        let marker_key =
+            key_for_script_payload(&[[P2PKH as u8].as_ref(), &SPLIT_MARKER_PKH].concat(), 0);
+
+        let coinbase_input = TxInput {
+            prev_out: OutPoint {
+                txid: Sha256d::new([0; 32]),
+                out_idx: 0xffff_ffff,
+            },
+            ..Default::default()
+        };
+        let block_txs = vec![
+            UnhashedTx {
+                version: 1,
+                inputs: vec![coinbase_input],
+                outputs: vec![TxOutput {
+                    value: 260_000_000,
+                    script: script1.clone(),
+                }],
+                lock_time: 0,
+            },
+            UnhashedTx {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: Sha256d::new([1; 32]),
+                        out_idx: 0,
+                    },
+                    ..Default::default()
+                }],
+                outputs: vec![
+                    TxOutput {
+                        value: 50_000,
+                        script: script2.clone(),
+                    },
+                    split_marker_tx_output(),
+                ],
+                lock_time: 0,
+            },
+        ];
+        let spent_outputs = [vec![TxOutput {
+            value: 60_000,
+            script: script1.clone(),
+        }]];
+
+        // Connect block
+        {
+            let mut batch = WriteBatch::default();
+            script_txs_writer.insert_block_txs(
+                &mut batch,
+                0,
+                &block_txs,
+                |tx_pos, input_idx| &spent_outputs[tx_pos][input_idx],
+                &mut cache,
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        // Marker payload has zero pages and no CF_SCRIPT_TXS key
+        check_pages(&script_txs_reader, P2PKH, &SPLIT_MARKER_PKH, [])?;
+        assert!(script_txs_reader
+            .db
+            .get(script_txs_reader.cf_script_txs, &marker_key)?
+            .is_none());
+        // Normal scripts are indexed normally
+        check_pages(&script_txs_reader, P2PKH, &payload1, [&[0, 1]])?;
+        check_pages(&script_txs_reader, P2PKH, &payload2, [&[1]])?;
+
+        // Disconnect block cleanly
+        {
+            let mut batch = WriteBatch::default();
+            script_txs_writer.delete_block_txs(
+                &mut batch,
+                0,
+                &block_txs,
+                |tx_pos, input_idx| &spent_outputs[tx_pos][input_idx],
+                &mut cache,
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        check_pages(&script_txs_reader, P2PKH, &SPLIT_MARKER_PKH, [])?;
+        assert!(script_txs_reader
+            .db
+            .get(script_txs_reader.cf_script_txs, &marker_key)?
+            .is_none());
+        check_pages(&script_txs_reader, P2PKH, &payload1, [])?;
+        check_pages(&script_txs_reader, P2PKH, &payload2, [])?;
+
         Ok(())
     }
 }

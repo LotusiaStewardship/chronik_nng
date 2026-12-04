@@ -4,7 +4,7 @@ use bitcoinsuite_core::{Bytes, Coin, OutPoint, Sha256d, UnhashedTx};
 use bitcoinsuite_error::{ErrorMeta, Result};
 use thiserror::Error;
 
-use crate::{script_payload::script_payloads, PayloadPrefix};
+use crate::{is_split_marker_output, script_payload::script_payloads, PayloadPrefix};
 
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct MempoolData {
@@ -79,6 +79,9 @@ impl MempoolData {
         time_first_seen: i64,
     ) -> Result<()> {
         for (out_idx, output) in tx.outputs.iter().enumerate() {
+            if is_split_marker_output(&tx, out_idx) {
+                continue;
+            }
             let outpoint = OutPoint {
                 txid: txid.clone(),
                 out_idx: out_idx as u32,
@@ -213,6 +216,9 @@ impl MempoolData {
             }
         }
         for (out_idx, output) in tx.outputs.iter().enumerate() {
+            if is_split_marker_output(&tx, out_idx) {
+                continue;
+            }
             let outpoint = OutPoint {
                 txid: txid.clone(),
                 out_idx: out_idx as u32,
@@ -626,5 +632,82 @@ mod tests {
                 is_coinbase: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_mempool_split_marker_exempt() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use PayloadPrefix::*;
+
+        bitcoinsuite_error::install()?;
+        let mut mempool = MempoolData::default();
+        let (script1, payload1) = (Script::p2pkh(&ShaRmd160::new([1; 20])), [1; 20]);
+        let (script2, payload2) = (Script::p2pkh(&ShaRmd160::new([2; 20])), [2; 20]);
+
+        let txid0 = make_hash(1);
+        let txid1 = make_hash(10);
+        let tx1 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: txid0.clone(),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 50_000,
+                    script: script2.clone(),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+        let spent_scripts1 = vec![script1.clone()];
+
+        // Insert marker tx into mempool
+        mempool.insert_mempool_tx(
+            txid1.clone(),
+            tx1.clone(),
+            make_spents(&spent_scripts1),
+            100,
+        )?;
+
+        // Stored mempool tx preserves the trailing -2 marker output verbatim
+        let stored = mempool.tx(&txid1).unwrap();
+        assert_eq!(stored.tx, tx1);
+        assert_eq!(stored.tx.outputs[1], split_marker_tx_output());
+
+        // Zero mempool script_txs and utxos entries for marker payload
+        check_outputs_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+        check_utxos_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+
+        // Normal input/output scripts are indexed normally
+        check_outputs(&mempool, P2PKH, &payload1, [(100, &txid1)]);
+        check_outputs(&mempool, P2PKH, &payload2, [(100, &txid1)]);
+        check_utxos(&mempool, P2PKH, &payload1, [], [(&txid0, 0)]);
+        check_utxos(&mempool, P2PKH, &payload2, [(&txid1, 0)], []);
+
+        // Remove (eviction) mode cleans up cleanly and preserves returned tx
+        let removed_tx = mempool.delete_mempool_tx(&txid1, MempoolDeleteMode::Remove)?;
+        assert_eq!(removed_tx, tx1);
+        assert_eq!(mempool, MempoolData::default());
+
+        // Re-insert and delete in Mined mode
+        mempool.insert_mempool_tx(
+            txid1.clone(),
+            tx1.clone(),
+            make_spents(&spent_scripts1),
+            100,
+        )?;
+        check_outputs_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+        check_utxos_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+
+        let mined_tx = mempool.delete_mempool_tx(&txid1, MempoolDeleteMode::Mined)?;
+        assert_eq!(mined_tx, tx1);
+        assert_eq!(mempool, MempoolData::default());
+
+        Ok(())
     }
 }

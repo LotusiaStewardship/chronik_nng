@@ -648,6 +648,198 @@ async fn test_split_marker_http_and_reorg() -> Result<()> {
         }
     );
 
+    // MULTI-BLOCK REORG with a marker tx in BOTH disconnected blocks:
+    // mine slp_tx into block 112, broadcast + mine another marker tx into
+    // block 113, invalidate both blocks, reconsider both, and check the
+    // marker outpoints at every step.
+    let mined_hashes = bitcoind.cmd_json("generatetoaddress", &["1", burn_address.as_str()])?;
+    let block112_hash_hex = mined_hashes[0].as_str().unwrap();
+    let block112_hash = Sha256d::from_hex_be(block112_hash_hex)?;
+    slp_indexer.write().await.process_next_msg()?;
+
+    // slp_tx marker outpoint is UNSPENT at its confirmed height 112
+    let slp_marker_state = validate_utxo_state(&client, &url, &slp_txid, 2).await?;
+    assert_eq!(slp_marker_state.height, 112);
+    assert!(slp_marker_state.is_confirmed);
+    assert_eq!(
+        slp_marker_state.state,
+        proto::UtxoStateVariant::Unspent as i32
+    );
+
+    // Broadcast a second marker tx and mine it into block 113
+    let tx3_utxo = utxos.pop().unwrap();
+    let tx3_leftover = tx3_utxo.output.value - burn_value - fee;
+    let tx3 = build_tx(
+        tx3_utxo.outpoint.clone(),
+        &anyone1_script,
+        vec![
+            TxOutput {
+                value: burn_value,
+                script: burn_address.to_script(),
+            },
+            TxOutput {
+                value: tx3_leftover,
+                script: anyone2_script.to_p2sh(),
+            },
+            split_marker_tx_output(),
+        ],
+    );
+    let response = client
+        .post(format!("{}/broadcast-tx", url))
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(
+            proto::BroadcastTxRequest {
+                raw_tx: tx3.ser().to_vec(),
+                skip_slp_check: false,
+            }
+            .encode_to_vec(),
+        )
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tx3_txid = Sha256d::from_slice(
+        &proto::BroadcastTxResponse::decode(response.bytes().await?)?.txid,
+    )?;
+    slp_indexer.write().await.process_next_msg()?;
+
+    // tx3 marker outpoint is UNSPENT at height -1 while in mempool
+    let tx3_marker_state = validate_utxo_state(&client, &url, &tx3_txid, 2).await?;
+    assert_eq!(tx3_marker_state.height, -1);
+    assert!(!tx3_marker_state.is_confirmed);
+    assert_eq!(
+        tx3_marker_state.state,
+        proto::UtxoStateVariant::Unspent as i32
+    );
+
+    let mined_hashes = bitcoind.cmd_json("generatetoaddress", &["1", burn_address.as_str()])?;
+    let block113_hash_hex = mined_hashes[0].as_str().unwrap();
+    let block113_hash = Sha256d::from_hex_be(block113_hash_hex)?;
+    slp_indexer.write().await.process_next_msg()?;
+
+    // tx3 marker outpoint is UNSPENT at its confirmed height 113
+    let tx3_marker_state = validate_utxo_state(&client, &url, &tx3_txid, 2).await?;
+    assert_eq!(tx3_marker_state.height, 113);
+    assert!(tx3_marker_state.is_confirmed);
+    assert_eq!(
+        tx3_marker_state.state,
+        proto::UtxoStateVariant::Unspent as i32
+    );
+
+    // Invalidate BOTH blocks, disconnect order 113 then 112; each marker tx
+    // returns to the mempool
+    bitcoind.cmd_string("invalidateblock", &[block113_hash_hex])?;
+    slp_indexer.write().await.process_next_msg()?;
+    slp_indexer.write().await.process_next_msg()?;
+    bitcoind.cmd_string("invalidateblock", &[block112_hash_hex])?;
+    slp_indexer.write().await.process_next_msg()?;
+    slp_indexer.write().await.process_next_msg()?;
+
+    // Both marker outpoints are UNSPENT at height -1 after the double
+    // disconnect and mempool re-entry
+    let tx3_marker_state = validate_utxo_state(&client, &url, &tx3_txid, 2).await?;
+    assert_eq!(tx3_marker_state.height, -1);
+    assert!(!tx3_marker_state.is_confirmed);
+    let slp_marker_state = validate_utxo_state(&client, &url, &slp_txid, 2).await?;
+    assert_eq!(slp_marker_state.height, -1);
+    assert!(!slp_marker_state.is_confirmed);
+
+    // Marker script has no UTXO rows even with both marker txs mempooled
+    let response = client
+        .get(format!("{}/script/p2pkh/{}/utxos", url, marker_pkh_hex))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        proto::Utxos::decode(response.bytes().await?)?,
+        proto::Utxos {
+            script_utxos: vec![]
+        }
+    );
+
+    // Reconsider both blocks in chain order; each marker tx is re-mined
+    bitcoind.cmd_string("reconsiderblock", &[block112_hash_hex])?;
+    slp_indexer.write().await.process_next_msg()?;
+    bitcoind.cmd_string("reconsiderblock", &[block113_hash_hex])?;
+    slp_indexer.write().await.process_next_msg()?;
+
+    // Both marker outpoints are UNSPENT at their re-confirmed heights
+    let slp_marker_state = validate_utxo_state(&client, &url, &slp_txid, 2).await?;
+    assert_eq!(slp_marker_state.height, 112);
+    assert!(slp_marker_state.is_confirmed);
+    let tx3_marker_state = validate_utxo_state(&client, &url, &tx3_txid, 2).await?;
+    assert_eq!(tx3_marker_state.height, 113);
+    assert!(tx3_marker_state.is_confirmed);
+
+    let response = client
+        .get(format!("{}/blockchain-info", url))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let info = proto::BlockchainInfo::decode(response.bytes().await?)?;
+    assert_eq!(info.tip_height, 113);
+
+    // ws_marker receives exactly the 7 undrained block events in order (the
+    // earlier Connected(111) from reconsidering block 111, then Connected 112,
+    // Connected 113, Disconnected 113, Disconnected 112, Connected 112,
+    // Connected 113) and never any marker script event
+    let expected_block_msgs = [
+        (
+            proto::subscribe_msg::MsgType::BlockConnected(proto::MsgBlockConnected {
+                block_hash: block111_hash.as_slice().to_vec(),
+            }),
+            "Connected(111)",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockConnected(proto::MsgBlockConnected {
+                block_hash: block112_hash.as_slice().to_vec(),
+            }),
+            "Connected(112)",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockConnected(proto::MsgBlockConnected {
+                block_hash: block113_hash.as_slice().to_vec(),
+            }),
+            "Connected(113)",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockDisconnected(proto::MsgBlockDisconnected {
+                block_hash: block113_hash.as_slice().to_vec(),
+            }),
+            "Disconnected(113)",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockDisconnected(proto::MsgBlockDisconnected {
+                block_hash: block112_hash.as_slice().to_vec(),
+            }),
+            "Disconnected(112)",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockConnected(proto::MsgBlockConnected {
+                block_hash: block112_hash.as_slice().to_vec(),
+            }),
+            "Connected(112) again",
+        ),
+        (
+            proto::subscribe_msg::MsgType::BlockConnected(proto::MsgBlockConnected {
+                block_hash: block113_hash.as_slice().to_vec(),
+            }),
+            "Connected(113) again",
+        ),
+    ];
+    for (expected_msg_type, label) in expected_block_msgs {
+        let msg = timeout(Duration::from_millis(200), ws_marker.next())
+            .await?
+            .unwrap()?;
+        let msg = proto::SubscribeMsg::decode(msg.into_data().as_slice())?;
+        assert_eq!(msg.msg_type, Some(expected_msg_type), "{label}");
+    }
+    assert!(
+        timeout(Duration::from_millis(100), ws_marker.next())
+            .await
+            .is_err(),
+        "Marker P2PKH subscriber must not receive any script events during the multi-block reorg"
+    );
+
     instance.cleanup()?;
     Ok(())
 }

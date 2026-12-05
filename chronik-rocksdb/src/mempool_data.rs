@@ -710,4 +710,115 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_mempool_split_marker_mined_survivor() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use PayloadPrefix::*;
+
+        // Two marker txs in mempool; mining one via the Mined-mode delete path
+        // must leave the survivor's mempool entries fully intact and must not
+        // create any UTXO or script-tx rows for the marker payload.
+        bitcoinsuite_error::install()?;
+        let mut mempool = MempoolData::default();
+        let (script1, payload1) = (Script::p2pkh(&ShaRmd160::new([1; 20])), [1; 20]);
+        let (script2, payload2) = (Script::p2pkh(&ShaRmd160::new([2; 20])), [2; 20]);
+        let (script3, payload3) = (Script::p2pkh(&ShaRmd160::new([3; 20])), [3; 20]);
+        let (script4, payload4) = (Script::p2pkh(&ShaRmd160::new([4; 20])), [4; 20]);
+
+        let txid0 = make_hash(1);
+        let txid1 = make_hash(10);
+        let txid2 = make_hash(11);
+        let make_marker_tx = |prev_out_idx: u32, output_script: &Script| -> UnhashedTx {
+            UnhashedTx {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: txid0.clone(),
+                        out_idx: prev_out_idx,
+                    },
+                    ..Default::default()
+                }],
+                outputs: vec![
+                    TxOutput {
+                        value: 50_000,
+                        script: output_script.clone(),
+                    },
+                    split_marker_tx_output(),
+                ],
+                lock_time: 0,
+            }
+        };
+        let tx1 = make_marker_tx(0, &script2);
+        let tx2 = make_marker_tx(1, &script4);
+        let spent_scripts1 = vec![script1.clone()];
+        let spent_scripts2 = vec![script3.clone()];
+
+        // Insert both marker txs
+        mempool.insert_mempool_tx(
+            txid1.clone(),
+            tx1.clone(),
+            make_spents(&spent_scripts1),
+            100,
+        )?;
+        mempool.insert_mempool_tx(
+            txid2.clone(),
+            tx2.clone(),
+            make_spents(&spent_scripts2),
+            101,
+        )?;
+        check_tx(&mempool, &txid1, &tx1, &spent_scripts1, 100);
+        check_tx(&mempool, &txid2, &tx2, &spent_scripts2, 101);
+
+        // Both txs carry the marker verbatim; marker payload has zero rows
+        assert_eq!(mempool.tx(&txid1).unwrap().tx.outputs[1], split_marker_tx_output());
+        assert_eq!(mempool.tx(&txid2).unwrap().tx.outputs[1], split_marker_tx_output());
+        check_outputs_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+        check_utxos_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+
+        // Normal entries of both txs are indexed normally
+        check_outputs(&mempool, P2PKH, &payload1, [(100, &txid1)]);
+        check_outputs(&mempool, P2PKH, &payload2, [(100, &txid1)]);
+        check_outputs(&mempool, P2PKH, &payload3, [(101, &txid2)]);
+        check_outputs(&mempool, P2PKH, &payload4, [(101, &txid2)]);
+        check_utxos(&mempool, P2PKH, &payload1, [], [(&txid0, 0)]);
+        check_utxos(&mempool, P2PKH, &payload2, [(&txid1, 0)], []);
+        check_utxos(&mempool, P2PKH, &payload3, [], [(&txid0, 1)]);
+        check_utxos(&mempool, P2PKH, &payload4, [(&txid2, 0)], []);
+        check_spends(&mempool, &txid0, [(0, &txid1, 0), (1, &txid2, 0)]);
+
+        // Mine tx1 via the Mined-mode delete path
+        let mined_tx = mempool.delete_mempool_tx(&txid1, MempoolDeleteMode::Mined)?;
+        assert_eq!(mined_tx, tx1);
+        check_tx_absent(&mempool, &txid1);
+
+        // Survivor tx2's mempool entries are intact, including its marker
+        // output and its spend
+        check_tx(&mempool, &txid2, &tx2, &spent_scripts2, 101);
+        assert_eq!(mempool.tx(&txid2).unwrap().tx.outputs[1], split_marker_tx_output());
+        check_outputs(&mempool, P2PKH, &payload3, [(101, &txid2)]);
+        check_outputs(&mempool, P2PKH, &payload4, [(101, &txid2)]);
+        check_utxos(&mempool, P2PKH, &payload3, [], [(&txid0, 1)]);
+        check_utxos(&mempool, P2PKH, &payload4, [(&txid2, 0)], []);
+        check_spends(&mempool, &txid0, [(1, &txid2, 0)]);
+
+        // Mined tx's mempool entries are gone
+        check_outputs_absent(&mempool, P2PKH, &payload1);
+        check_outputs_absent(&mempool, P2PKH, &payload2);
+        check_utxos_absent(&mempool, P2PKH, &payload1);
+        check_utxos_absent(&mempool, P2PKH, &payload2);
+        check_spends_absent(&mempool, &txid1);
+
+        // Mining one marker tx still creates no UTXO or script-tx rows for
+        // the marker payload
+        check_outputs_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+        check_utxos_absent(&mempool, P2PKH, &SPLIT_MARKER_PKH);
+
+        // Remove the survivor: back to the clean default
+        let removed_tx = mempool.delete_mempool_tx(&txid2, MempoolDeleteMode::Remove)?;
+        assert_eq!(removed_tx, tx2);
+        assert_eq!(mempool, MempoolData::default());
+
+        Ok(())
+    }
 }

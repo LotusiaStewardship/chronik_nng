@@ -191,8 +191,8 @@ mod tests {
     use rocksdb::WriteBatch;
 
     use crate::{
-        split_marker_tx_output, Block, BlockStats, BlockStatsReader, BlockStatsWriter, BlockTxs,
-        Db, TxEntry,
+        split_marker_tx_output, Block, BlockHeight, BlockStats, BlockStatsReader,
+        BlockStatsWriter, BlockTxs, Db, TxEntry,
     };
 
     #[test]
@@ -338,6 +338,161 @@ mod tests {
         writer.delete_by_height(&mut batch, 1)?;
         db.write_batch(batch)?;
         assert_eq!(reader.by_height(1)?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_stats_split_marker_paired_delta() -> Result<()> {
+        // Two blocks identical except that the second carries one extra
+        // trailing split marker output on its single normal tx. The marker
+        // must not change any satoshi sum: only num_outputs grows by +1 per
+        // marker tx, and the implied fee stays the true fee.
+        bitcoinsuite_error::install()?;
+        let tempdir = tempdir::TempDir::new("slp-indexer-rocks--block-stats-marker-delta")?;
+        let db = Db::open(tempdir.path())?;
+        let writer = BlockStatsWriter::new(&db)?;
+        let reader = BlockStatsReader::new(&db)?;
+
+        let script1 = Script::p2pkh(&ShaRmd160::new([1; 20]));
+        let script2 = Script::p2pkh(&ShaRmd160::new([2; 20]));
+
+        let make_coinbase = || -> UnhashedTx {
+            UnhashedTx {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: Sha256d::new([0; 32]),
+                        out_idx: 0xffff_ffff,
+                    },
+                    ..Default::default()
+                }],
+                outputs: vec![
+                    TxOutput {
+                        value: 0,
+                        script: Script::opreturn(&[b"coinbase"]),
+                    },
+                    TxOutput {
+                        value: 260_000_000,
+                        script: script1.clone(),
+                    },
+                ],
+                lock_time: 0,
+            }
+        };
+        let spent_output = TxOutput {
+            value: 100_000,
+            script: script1.clone(),
+        };
+        let make_tx1 = |with_marker: bool| -> UnhashedTx {
+            let mut outputs = vec![TxOutput {
+                value: 95_000,
+                script: script2.clone(),
+            }];
+            if with_marker {
+                outputs.push(split_marker_tx_output());
+            }
+            UnhashedTx {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: Sha256d::new([1; 32]),
+                        out_idx: 0,
+                    },
+                    ..Default::default()
+                }],
+                outputs,
+                lock_time: 0,
+            }
+        };
+        let make_block = |height: BlockHeight, hash_byte: u8| -> Block {
+            Block {
+                hash: Sha256d::new([hash_byte; 32]),
+                prev_hash: Sha256d::new([hash_byte - 1; 32]),
+                height,
+                n_bits: 0x1d00ffff,
+                timestamp: 1_796_849_400 + height as i64,
+                file_num: 0,
+                data_pos: 100,
+            }
+        };
+        let make_block_txs = |height: BlockHeight| -> BlockTxs {
+            BlockTxs {
+                block_height: height,
+                txs: vec![
+                    TxEntry {
+                        txid: Sha256d::new([10; 32]),
+                        data_pos: 180,
+                        tx_size: 120,
+                        is_coinbase: true,
+                        ..Default::default()
+                    },
+                    TxEntry {
+                        txid: Sha256d::new([11; 32]),
+                        data_pos: 300,
+                        tx_size: 250,
+                        is_coinbase: false,
+                        ..Default::default()
+                    },
+                ],
+            }
+        };
+
+        let blocks = [
+            // Height 1: no marker tx
+            (
+                make_block(1, 9),
+                vec![make_coinbase(), make_tx1(false)],
+                false,
+            ),
+            // Height 2: identical except tx1 carries the marker output
+            (
+                make_block(2, 10),
+                vec![make_coinbase(), make_tx1(true)],
+                true,
+            ),
+        ];
+        for (block, txs, with_marker) in blocks {
+            let block_txs = make_block_txs(block.height);
+            let mut batch = WriteBatch::default();
+            writer.insert_block_txs(&mut batch, &block, &txs, &block_txs, |_tx_pos, _input_idx| {
+                &spent_output
+            })?;
+            db.write_batch(batch)?;
+
+            let height = block.height;
+            let stats = reader.by_height(height)?.expect("block stats missing");
+            assert_eq!(stats.num_txs, 2);
+            assert_eq!(stats.num_inputs, 2);
+            assert_eq!(stats.sum_input_sats, 100_000);
+            assert_eq!(stats.sum_coinbase_output_sats, 260_000_000);
+            assert_eq!(stats.sum_normal_output_sats, 95_000);
+            assert_eq!(stats.sum_burned_sats, 0);
+            if with_marker {
+                assert_eq!(stats.num_outputs, 4);
+            } else {
+                assert_eq!(stats.num_outputs, 3);
+            }
+            // The marker's -2 sats must not distort the implied fee:
+            // sum_input_sats - sum_normal_output_sats == true fee (5_000 sats)
+            assert_eq!(
+                stats.sum_input_sats - stats.sum_normal_output_sats,
+                5_000
+            );
+        }
+
+        // Delta between the paired blocks: exactly one extra output, every
+        // satoshi sum identical
+        let plain = reader.by_height(1)?.unwrap();
+        let marker = reader.by_height(2)?.unwrap();
+        assert_eq!(marker.num_outputs - plain.num_outputs, 1);
+        assert_eq!(marker.sum_input_sats, plain.sum_input_sats);
+        assert_eq!(
+            marker.sum_normal_output_sats,
+            plain.sum_normal_output_sats
+        );
+        assert_eq!(marker.sum_coinbase_output_sats, plain.sum_coinbase_output_sats);
+        assert_eq!(marker.sum_burned_sats, plain.sum_burned_sats);
 
         Ok(())
     }

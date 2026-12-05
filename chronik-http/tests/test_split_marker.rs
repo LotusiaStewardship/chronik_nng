@@ -271,6 +271,19 @@ async fn test_split_marker_http_and_reorg() -> Result<()> {
         }
     );
 
+    // POST /validate-utxos on the marker outpoint (mempool phase): the marker
+    // output is reported UNSPENT at height -1 (unconfirmed). This pins the
+    // current API semantics: the marker output is validated like any other
+    // output (matching the OP_RETURN precedent), so any future change is a
+    // conscious one.
+    let marker_utxo_state = validate_utxo_state(&client, &url, &txid, 2).await?;
+    assert_eq!(marker_utxo_state.height, -1);
+    assert!(!marker_utxo_state.is_confirmed);
+    assert_eq!(
+        marker_utxo_state.state,
+        proto::UtxoStateVariant::Unspent as i32
+    );
+
     // Normal recipient UTXOs in mempool work as expected
     let response = client
         .get(format!(
@@ -433,6 +446,17 @@ async fn test_split_marker_http_and_reorg() -> Result<()> {
             .is_none());
     }
 
+    // POST /validate-utxos on the marker outpoint (confirmed phase): the
+    // marker output is reported UNSPENT at its confirmed height, pinning
+    // current API semantics
+    let marker_utxo_state = validate_utxo_state(&client, &url, &txid, 2).await?;
+    assert_eq!(marker_utxo_state.height, 111);
+    assert!(marker_utxo_state.is_confirmed);
+    assert_eq!(
+        marker_utxo_state.state,
+        proto::UtxoStateVariant::Unspent as i32
+    );
+
     // Confirmed recipient UTXOs work as expected
     let response = client
         .get(format!(
@@ -496,6 +520,16 @@ async fn test_split_marker_http_and_reorg() -> Result<()> {
             txs: vec![],
             num_pages: 0,
         }
+    );
+
+    // POST /validate-utxos on the marker outpoint after disconnect: the tx is
+    // back in the mempool, so the marker output is UNSPENT at height -1 again
+    let marker_utxo_state = validate_utxo_state(&client, &url, &txid, 2).await?;
+    assert_eq!(marker_utxo_state.height, -1);
+    assert!(!marker_utxo_state.is_confirmed);
+    assert_eq!(
+        marker_utxo_state.state,
+        proto::UtxoStateVariant::Unspent as i32
     );
 
     // ws_marker receives BlockDisconnected only, never Reorg(txid) or AddedToMempool(txid)
@@ -616,4 +650,37 @@ async fn test_split_marker_http_and_reorg() -> Result<()> {
 
     instance.cleanup()?;
     Ok(())
+}
+
+/// POST /validate-utxos for a single outpoint and return its `UtxoState`,
+/// asserting an OK response with exactly one state.
+async fn validate_utxo_state(
+    client: &reqwest::Client,
+    url: &str,
+    txid: &Sha256d,
+    out_idx: u32,
+) -> Result<proto::UtxoState> {
+    let response = client
+        .post(format!("{}/validate-utxos", url))
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(
+            proto::ValidateUtxoRequest {
+                outpoints: vec![proto::OutPoint {
+                    txid: txid.as_slice().to_vec(),
+                    out_idx,
+                }],
+            }
+            .encode_to_vec(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let proto_validate = proto::ValidateUtxoResponse::decode(response.bytes().await.unwrap())?;
+    assert_eq!(proto_validate.utxo_states.len(), 1);
+    Ok(proto_validate
+        .utxo_states
+        .into_iter()
+        .next()
+        .expect("one utxo state"))
 }

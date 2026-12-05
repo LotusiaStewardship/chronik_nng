@@ -164,4 +164,69 @@ mod tests {
         assert!(!is_split_marker_output(&coinbase_tx, 1));
         assert!(!is_split_marker_output_with_coinbase(&tx, 1, true));
     }
+
+    #[test]
+    fn test_split_marker_near_miss_not_exempt() {
+        // Outputs that superficially resemble the ADR 004 split marker but
+        // must NOT match `is_split_marker_tx_output` / `is_split_marker_output*`,
+        // guarding against over-exemption.
+        let non_coinbase_input = TxInput {
+            prev_out: OutPoint {
+                txid: Sha256d::new([7; 32]),
+                out_idx: 0,
+            },
+            ..Default::default()
+        };
+        let make_last_output_tx = |script: Script| -> UnhashedTx {
+            UnhashedTx {
+                version: 1,
+                inputs: vec![non_coinbase_input.clone()],
+                outputs: vec![TxOutput {
+                    value: SPLIT_MARKER_VALUE,
+                    script,
+                }],
+                lock_time: 0,
+            }
+        };
+
+        // Truncated / partial P2PKH byte strings matching a prefix of the
+        // marker script with value -2 do not match, at any truncation length
+        let truncated_script = |len: usize| -> Script {
+            Script::from_slice(&SPLIT_MARKER_SCRIPT[..len])
+        };
+        for len in 1..SPLIT_MARKER_SCRIPT.len() {
+            let tx_truncated = make_last_output_tx(truncated_script(len));
+            assert!(
+                !is_split_marker_tx_output(&tx_truncated.outputs[0]),
+                "truncated marker script prefix of {len} bytes must not match"
+            );
+            assert!(
+                !is_split_marker_output(&tx_truncated, 0),
+                "truncated marker script prefix of {len} bytes must not exempt output 0"
+            );
+        }
+
+        // Marker script embedded inside an OP_RETURN payload with value -2
+        // does not match
+        let tx_opreturn = make_last_output_tx(Script::opreturn(&[&SPLIT_MARKER_SCRIPT[..]]));
+        assert!(!is_split_marker_tx_output(&tx_opreturn.outputs[0]));
+        assert!(!is_split_marker_output(&tx_opreturn, 0));
+
+        // Marker script plus one extra trailing byte with value -2 does not
+        // match
+        let mut extended_script = SPLIT_MARKER_SCRIPT.to_vec();
+        extended_script.push(0x51);
+        let tx_extended = make_last_output_tx(Script::from_slice(&extended_script));
+        assert!(!is_split_marker_tx_output(&tx_extended.outputs[0]));
+        assert!(!is_split_marker_output(&tx_extended, 0));
+
+        // Same near-misses stay non-exempt when the caller already knows the
+        // tx is not coinbase, and stay exempt-neutral for coinbase callers
+        let tx_truncated_last = make_last_output_tx(truncated_script(SPLIT_MARKER_SCRIPT.len() - 1));
+        assert!(!is_split_marker_output_with_coinbase(&tx_truncated_last, 0, false));
+        assert!(!is_split_marker_output_with_coinbase(&tx_opreturn, 0, false));
+        assert!(!is_split_marker_output_with_coinbase(&tx_extended, 0, false));
+        assert!(!is_split_marker_output_with_coinbase(&tx_opreturn, 0, true));
+        assert!(!is_split_marker_output_with_coinbase(&tx_extended, 0, true));
+    }
 }

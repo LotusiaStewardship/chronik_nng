@@ -13,8 +13,8 @@ use zerocopy::{AsBytes, FromBytes, Unaligned, U32, U64};
 
 use crate::{
     data::interpret_slice, is_coinbase_tx, is_split_marker_output_with_coinbase,
-    outpoint_data::OutpointData, script_payload::script_payloads, Db, OutpointEntry, PayloadPrefix,
-    Timings, TxNum, TxReader, CF,
+    is_split_marker_tx_output, outpoint_data::OutpointData, script_payload::script_payloads, Db,
+    OutpointEntry, PayloadPrefix, Timings, TxNum, TxReader, CF,
 };
 
 pub const CF_UTXOS: &str = "utxos";
@@ -50,7 +50,7 @@ struct UtxoData {
     field: U64<LE>,
 }
 
-#[derive(Debug, Error, ErrorMeta)]
+#[derive(Debug, Error, ErrorMeta, PartialEq, Eq)]
 pub enum UtxosError {
     #[critical()]
     #[error("Unknown input spent: {0:?}")]
@@ -63,6 +63,10 @@ pub enum UtxosError {
     #[critical()]
     #[error("Inconsistent DB state, UTXO doesn't exists: {0:?}")]
     InconsistentDbUtxoDoesntExists(OutpointData),
+
+    #[critical()]
+    #[error("Inconsistent DB state, spent split marker output: {0:?}")]
+    InconsistentDbSpentSplitMarker(OutPoint),
 }
 
 use self::UtxosError::*;
@@ -156,6 +160,14 @@ impl<'a> UtxosWriter<'a> {
                 .enumerate()
             {
                 let spent_output = block_spent_output_fn(tx_pos, input_idx);
+                // A spent split marker output means chain/index divergence:
+                // marker outputs are exempt from indexing, so a block spending
+                // one can only be reconciled with lotusd if the marker was in
+                // lotusd's UTXO set, which must never happen. Hard-error
+                // instead of packing the -2 value through the UTXO field mask.
+                if is_split_marker_tx_output(spent_output) {
+                    return Err(InconsistentDbSpentSplitMarker(input.prev_out.clone()).into());
+                }
                 for script_payload in script_payloads(&spent_output.script) {
                     let script_payload = script_payload.payload.into_vec();
                     let outpoints = input_outpoints.entry(script_payload).or_insert(vec![]);
@@ -237,6 +249,14 @@ impl<'a> UtxosWriter<'a> {
         for (tx_pos, tx) in txs.iter().skip(1).enumerate() {
             for (input_idx, input) in tx.inputs.iter().enumerate() {
                 let spent_output = block_spent_output_fn(tx_pos, input_idx);
+                // Same guard as `insert_block_txs`: re-creating a UTXO from a
+                // spent split marker output would write the -2 value masked to
+                // ~i64::MAX under the marker payload. The marker is never in
+                // the UTXO set, so a spent marker means chain/index divergence
+                // and must fail loudly.
+                if is_split_marker_tx_output(spent_output) {
+                    return Err(InconsistentDbSpentSplitMarker(input.prev_out.clone()).into());
+                }
                 let spent_tx_num = match new_tx_nums.get(&input.prev_out.txid) {
                     Some(&tx_num) => tx_num,
                     None => tx_reader
@@ -401,8 +421,8 @@ impl PartialOrd for UtxoData {
 mod test {
     use crate::{
         input_tx_nums::fetch_input_tx_nums, utxos::UtxoData, BlockHeight, BlockTxs, Db,
-        OutpointEntry, PayloadPrefix, TxEntry, TxNum, TxWriter, UtxoEntry, UtxosReader,
-        UtxosWriter,
+        OutpointEntry, PayloadPrefix, TxEntry, TxNum, TxWriter, UtxoEntry, UtxosError,
+        UtxosReader, UtxosWriter,
     };
     use bitcoinsuite_core::{
         ecc::PubKey, OutPoint, Script, Sha256d, ShaRmd160, TxInput, TxOutput, UnhashedTx,
@@ -1002,6 +1022,111 @@ mod test {
             }]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_delete_block_txs_rejects_marker_spent_output() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use PayloadPrefix::*;
+
+        bitcoinsuite_error::install()?;
+        let tempdir = tempdir::TempDir::new("slp-indexer-rocks--utxos-marker-spent-guard")?;
+        let db = Db::open(tempdir.path())?;
+        let utxo_writer = UtxosWriter::new(&db)?;
+        let utxo_reader = UtxosReader::new(&db)?;
+        let marker_key = [[P2PKH as u8].as_ref(), &SPLIT_MARKER_PKH].concat();
+
+        // Block: coinbase + tx spending the split marker outpoint. The spent
+        // marker output (as it would appear in block undo data) is handed to
+        // the writer via `block_spent_output_fn`. The marker prev_out txid is
+        // deliberately absent from the block and DB, proving the guard fires
+        // before any txid lookup or UTXO mutation.
+        let marker_prev_out = OutPoint {
+            txid: Sha256d::new([20; 32]),
+            out_idx: 1,
+        };
+        let coinbase_tx = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([0; 32]),
+                    out_idx: 0xffff_ffff,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![TxOutput {
+                value: 260_000_000,
+                script: Script::p2pkh(&ShaRmd160::new([1; 20])),
+            }],
+            lock_time: 0,
+        };
+        let spend_tx = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: marker_prev_out.clone(),
+                ..Default::default()
+            }],
+            outputs: vec![TxOutput {
+                value: 1_000,
+                script: Script::p2pkh(&ShaRmd160::new([9; 20])),
+            }],
+            lock_time: 0,
+        };
+        let block_txids = [Sha256d::new([21; 32]), Sha256d::new([22; 32])];
+        let block_txs = [coinbase_tx, spend_tx];
+        let spent_outputs = [vec![split_marker_tx_output()]];
+        let expected_err = UtxosError::InconsistentDbSpentSplitMarker(marker_prev_out.clone());
+
+        // Disconnect/undo path: `delete_block_txs` must hard-error on the
+        // spent marker output and write zero CF_UTXOS rows for the marker
+        // payload
+        {
+            let mut batch = WriteBatch::default();
+            let result = utxo_writer.delete_block_txs(
+                &mut batch,
+                1,
+                |i| &block_txids[i],
+                &block_txs,
+                |tx_pos, input_idx| &spent_outputs[tx_pos][input_idx],
+            );
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<UtxosError>(),
+                Some(&expected_err)
+            );
+            db.write_batch(batch)?;
+            assert!(utxo_reader
+                .db
+                .get(utxo_reader.cf_utxos, &marker_key)?
+                .is_none());
+            assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        }
+
+        // Connect/spend-deletion path: `insert_block_txs` must hard-error the
+        // same way. The spent tx_num is irrelevant; the guard fires before it
+        // is used.
+        {
+            let mut batch = WriteBatch::default();
+            let input_tx_nums = [vec![7u64]];
+            let result = utxo_writer.insert_block_txs(
+                &mut batch,
+                1,
+                |i| &block_txids[i],
+                &block_txs,
+                |tx_pos, input_idx| &spent_outputs[tx_pos][input_idx],
+                &input_tx_nums,
+            );
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<UtxosError>(),
+                Some(&expected_err)
+            );
+            db.write_batch(batch)?;
+            assert!(utxo_reader
+                .db
+                .get(utxo_reader.cf_utxos, &marker_key)?
+                .is_none());
+            assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        }
         Ok(())
     }
 }

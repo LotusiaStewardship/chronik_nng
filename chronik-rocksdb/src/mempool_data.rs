@@ -4,7 +4,7 @@ use bitcoinsuite_core::{Bytes, Coin, OutPoint, Sha256d, UnhashedTx};
 use bitcoinsuite_error::{ErrorMeta, Result};
 use thiserror::Error;
 
-use crate::{is_split_marker_output, script_payload::script_payloads, PayloadPrefix};
+use crate::{is_split_marker_tx_output, script_payload::script_payloads, PayloadPrefix};
 
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct MempoolData {
@@ -79,7 +79,10 @@ impl MempoolData {
         time_first_seen: i64,
     ) -> Result<()> {
         for (out_idx, output) in tx.outputs.iter().enumerate() {
-            if is_split_marker_output(&tx, out_idx) {
+            // ADR 004: like lotusd's coin rule (coins.cpp AddCoin), ANY
+            // output with the marker script and the -2 value is never a
+            // coin, regardless of position or coinbase status.
+            if is_split_marker_tx_output(output) {
                 continue;
             }
             let outpoint = OutPoint {
@@ -216,7 +219,9 @@ impl MempoolData {
             }
         }
         for (out_idx, output) in tx.outputs.iter().enumerate() {
-            if is_split_marker_output(&tx, out_idx) {
+            // Same lotusd coin rule as `insert_mempool_tx` (ADR 004):
+            // skip every -2 marker-script output, position-agnostic.
+            if is_split_marker_tx_output(output) {
                 continue;
             }
             let outpoint = OutPoint {
@@ -817,6 +822,86 @@ mod tests {
         // Remove the survivor: back to the clean default
         let removed_tx = mempool.delete_mempool_tx(&txid2, MempoolDeleteMode::Remove)?;
         assert_eq!(removed_tx, tx2);
+        assert_eq!(mempool, MempoolData::default());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_mempool_split_marker_non_last_and_squat() -> Result<()> {
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH, SPLIT_MARKER_SCRIPT};
+        use PayloadPrefix::*;
+
+        // Pins lotusd's coin rule (ADR 004) for mempool indexing: a -2
+        // marker-script output in a NON-last position is exempt (lotusd's
+        // AddCoin skips it regardless of position or coinbase status), while
+        // a marker-script output with any other value (a squatted coin) is
+        // indexed normally.
+        bitcoinsuite_error::install()?;
+        let mut mempool = MempoolData::default();
+        let (script1, payload1) = (Script::p2pkh(&ShaRmd160::new([1; 20])), [1; 20]);
+        let (script2, payload2) = (Script::p2pkh(&ShaRmd160::new([2; 20])), [2; 20]);
+
+        let txid0 = make_hash(1);
+        let txid1 = make_hash(10);
+        let marker_squat_output = TxOutput {
+            value: 2_000,
+            script: Script::from_slice(&SPLIT_MARKER_SCRIPT),
+        };
+        let tx1 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: txid0.clone(),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                // Marker output in a NON-last position: exempt from indexing.
+                split_marker_tx_output(),
+                TxOutput {
+                    value: 50_000,
+                    script: script2.clone(),
+                },
+                // Marker script with a non-(-2) value: indexed normally.
+                marker_squat_output.clone(),
+            ],
+            lock_time: 0,
+        };
+        let spent_scripts1 = vec![script1.clone()];
+
+        mempool.insert_mempool_tx(txid1.clone(), tx1.clone(), make_spents(&spent_scripts1), 100)?;
+
+        // Stored mempool tx preserves all outputs verbatim
+        let stored = mempool.tx(&txid1).unwrap();
+        assert_eq!(stored.tx, tx1);
+        assert_eq!(stored.tx.outputs[0], split_marker_tx_output());
+        assert_eq!(stored.tx.outputs[2], marker_squat_output);
+
+        // The -2 marker output created no rows for the marker payload; the
+        // squatted marker-script coin is indexed with its true value
+        check_outputs(&mempool, P2PKH, &SPLIT_MARKER_PKH, [(100, &txid1)]);
+        check_utxos(&mempool, P2PKH, &SPLIT_MARKER_PKH, [(&txid1, 2)], []);
+        // Normal output and spend entries are indexed normally
+        check_outputs(&mempool, P2PKH, &payload1, [(100, &txid1)]);
+        check_outputs(&mempool, P2PKH, &payload2, [(100, &txid1)]);
+        check_utxos(&mempool, P2PKH, &payload1, [], [(&txid0, 0)]);
+        check_utxos(&mempool, P2PKH, &payload2, [(&txid1, 1)], []);
+
+        // Remove (eviction) mode cleans up cleanly, including the squat
+        let removed_tx = mempool.delete_mempool_tx(&txid1, MempoolDeleteMode::Remove)?;
+        assert_eq!(removed_tx, tx1);
+        assert_eq!(mempool, MempoolData::default());
+
+        // Re-insert and mine: the non-last marker stays exempt in the mined
+        // delete path too, and the squat cleans up with it
+        mempool.insert_mempool_tx(txid1.clone(), tx1.clone(), make_spents(&spent_scripts1), 100)?;
+        check_outputs(&mempool, P2PKH, &SPLIT_MARKER_PKH, [(100, &txid1)]);
+        check_utxos(&mempool, P2PKH, &SPLIT_MARKER_PKH, [(&txid1, 2)], []);
+
+        let mined_tx = mempool.delete_mempool_tx(&txid1, MempoolDeleteMode::Mined)?;
+        assert_eq!(mined_tx, tx1);
         assert_eq!(mempool, MempoolData::default());
 
         Ok(())

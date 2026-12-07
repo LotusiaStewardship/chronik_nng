@@ -8,7 +8,7 @@ use zerocopy::AsBytes;
 
 use crate::{
     data::interpret_slice,
-    is_coinbase_tx, is_split_marker_output_with_coinbase,
+    is_split_marker_tx_output,
     merge_ops::{
         full_merge_ordered_list, partial_merge_ordered_list, PREFIX_DELETE, PREFIX_INSERT,
     },
@@ -136,9 +136,11 @@ fn prepare_tx_nums_by_payload<'b>(
     let mut payload_tx_nums = HashMap::<_, BTreeSet<TxNum>>::new();
     for (tx_idx, tx) in txs.iter().enumerate() {
         let tx_num = first_tx_num + tx_idx as u64;
-        let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
-        for (out_idx, output) in tx.outputs.iter().enumerate() {
-            if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+        for output in tx.outputs.iter() {
+            // ADR 004: like lotusd's coin rule (coins.cpp AddCoin), ANY
+            // output with the marker script and the -2 value is never
+            // indexed, regardless of position or coinbase status.
+            if is_split_marker_tx_output(output) {
                 continue;
             }
             for script_payload in script_payloads(&output.script) {
@@ -515,7 +517,7 @@ mod test {
 
     #[test]
     fn test_split_marker_exempt() -> Result<()> {
-        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH, SPLIT_MARKER_SCRIPT};
         use PayloadPrefix::*;
 
         bitcoinsuite_error::install()?;
@@ -537,6 +539,10 @@ mod test {
                 out_idx: 0xffff_ffff,
             },
             ..Default::default()
+        };
+        let marker_squat_output = TxOutput {
+            value: 5_000,
+            script: Script::from_slice(&SPLIT_MARKER_SCRIPT),
         };
         let block_txs = vec![
             UnhashedTx {
@@ -566,11 +572,39 @@ mod test {
                 ],
                 lock_time: 0,
             },
+            // Third tx pins lotusd's coin rule (ADR 004) for the crafted
+            // pre-gate shapes: a -2 marker-script output in a NON-last
+            // position must not be indexed, while a marker-script output with
+            // any other value (a squatted coin) must stay visible in
+            // script_txs.
+            UnhashedTx {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: Sha256d::new([2; 32]),
+                        out_idx: 0,
+                    },
+                    ..Default::default()
+                }],
+                outputs: vec![
+                    // Marker output in a NON-last position: not indexed.
+                    split_marker_tx_output(),
+                    // Marker script with a non-(-2) value: indexed normally.
+                    marker_squat_output,
+                ],
+                lock_time: 0,
+            },
         ];
-        let spent_outputs = [vec![TxOutput {
-            value: 60_000,
-            script: script1.clone(),
-        }]];
+        let spent_outputs = [
+            vec![TxOutput {
+                value: 60_000,
+                script: script1.clone(),
+            }],
+            vec![TxOutput {
+                value: 50_000,
+                script: script2.clone(),
+            }],
+        ];
 
         // Connect block
         {
@@ -585,15 +619,16 @@ mod test {
             db.write_batch(batch)?;
         }
 
-        // Marker payload has zero pages and no CF_SCRIPT_TXS key
-        check_pages(&script_txs_reader, P2PKH, &SPLIT_MARKER_PKH, [])?;
+        // Neither -2 marker output (tx1 last position, tx2 non-last position)
+        // is indexed; the squatted marker-script coin on tx2 is
+        check_pages(&script_txs_reader, P2PKH, &SPLIT_MARKER_PKH, [&[2]])?;
         assert!(script_txs_reader
             .db
             .get(script_txs_reader.cf_script_txs, &marker_key)?
-            .is_none());
+            .is_some());
         // Normal scripts are indexed normally
         check_pages(&script_txs_reader, P2PKH, &payload1, [&[0, 1]])?;
-        check_pages(&script_txs_reader, P2PKH, &payload2, [&[1]])?;
+        check_pages(&script_txs_reader, P2PKH, &payload2, [&[1, 2]])?;
 
         // Disconnect block cleanly
         {
@@ -609,10 +644,12 @@ mod test {
         }
 
         check_pages(&script_txs_reader, P2PKH, &SPLIT_MARKER_PKH, [])?;
+        // The squatted coin's page is emptied by the delete merge; the key
+        // may remain with an empty value (merges cannot delete keys)
         assert!(script_txs_reader
             .db
             .get(script_txs_reader.cf_script_txs, &marker_key)?
-            .is_none());
+            .map_or(true, |value| value.is_empty()));
         check_pages(&script_txs_reader, P2PKH, &payload1, [])?;
         check_pages(&script_txs_reader, P2PKH, &payload2, [])?;
 

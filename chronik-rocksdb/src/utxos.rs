@@ -12,9 +12,9 @@ use thiserror::Error;
 use zerocopy::{AsBytes, FromBytes, Unaligned, U32, U64};
 
 use crate::{
-    data::interpret_slice, is_coinbase_tx, is_split_marker_output_with_coinbase,
-    is_split_marker_tx_output, outpoint_data::OutpointData, script_payload::script_payloads, Db,
-    OutpointEntry, PayloadPrefix, Timings, TxNum, TxReader, CF,
+    data::interpret_slice, is_split_marker_tx_output, outpoint_data::OutpointData,
+    script_payload::script_payloads, Db, OutpointEntry, PayloadPrefix, Timings, TxNum, TxReader,
+    CF,
 };
 
 pub const CF_UTXOS: &str = "utxos";
@@ -105,9 +105,11 @@ impl<'a> UtxosWriter<'a> {
         for (tx_idx, tx) in txs.iter().enumerate() {
             let txid = txids_fn(tx_idx);
             new_tx_nums.insert(txid.clone(), tx_num);
-            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
             for (out_idx, output) in tx.outputs.iter().enumerate() {
-                if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+                // ADR 004: like lotusd's coin rule (coins.cpp AddCoin), ANY
+                // output with the marker script and the -2 value is never a
+                // coin, regardless of position or coinbase status.
+                if is_split_marker_tx_output(output) {
                     continue;
                 }
                 for script_payload_state in script_payloads(&output.script) {
@@ -288,10 +290,11 @@ impl<'a> UtxosWriter<'a> {
             }
         }
         let mut tx_num = first_tx_num;
-        for (tx_idx, tx) in txs.iter().enumerate() {
-            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
+        for tx in txs.iter() {
             for (out_idx, output) in tx.outputs.iter().enumerate() {
-                if is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase) {
+                // Same lotusd coin rule as `insert_block_txs` (ADR 004):
+                // skip every -2 marker-script output, position-agnostic.
+                if is_split_marker_tx_output(output) {
                     continue;
                 }
                 for script_payload in script_payloads(&output.script) {
@@ -697,7 +700,7 @@ mod test {
 
     #[test]
     fn test_split_marker_exempt() -> Result<()> {
-        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH};
+        use crate::{split_marker_tx_output, SPLIT_MARKER_PKH, SPLIT_MARKER_SCRIPT};
         use bitcoinsuite_core::BitcoinCode;
         use PayloadPrefix::*;
 
@@ -930,6 +933,184 @@ mod test {
             .db
             .get(utxo_reader.cf_utxos, &marker_key)?
             .is_none());
+        assert_eq!(utxo_reader.utxos(P2PKH, &payload2)?, vec![]);
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload1)?,
+            vec![
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 1,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 3,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 4,
+                        out_idx: 0,
+                    },
+                    value: 98_000,
+                    is_partial_script: false,
+                },
+            ]
+        );
+
+        // Connect block 3: pins lotusd's coin rule (ADR 004) for the crafted
+        // pre-gate shapes. The coinbase carries a -2 marker-script output in
+        // a NON-last position and the normal tx carries one too; both must be
+        // exempt from indexing (lotusd's AddCoin skips them regardless of
+        // position or coinbase status). A marker-script output with any other
+        // value (a squatted coin) must stay visible in the UTXO set.
+        let txid3_cb = Sha256d::new([15; 32]);
+        let tx3_cb = UnhashedTx {
+            version: 1,
+            inputs: vec![coinbase_input()],
+            outputs: vec![
+                // Marker output in a NON-last position inside a coinbase:
+                // exempt from indexing like every other -2 marker output.
+                split_marker_tx_output(),
+                TxOutput {
+                    value: 260_000_000,
+                    script: script1.clone(),
+                },
+            ],
+            lock_time: 0,
+        };
+        let txid3 = Sha256d::new([16; 32]);
+        let marker_squat_output = TxOutput {
+            value: 1_234,
+            script: Script::from_slice(&SPLIT_MARKER_SCRIPT),
+        };
+        let tx3 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: txid2.clone(),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                // Marker output in a NON-last position: exempt from indexing.
+                split_marker_tx_output(),
+                TxOutput {
+                    value: 97_000,
+                    script: script2.clone(),
+                },
+                // Marker script with a non-(-2) value: squatted coin that
+                // must stay visible in the UTXO set.
+                marker_squat_output.clone(),
+            ],
+            lock_time: 0,
+        };
+        let spent3 = [vec![TxOutput {
+            value: 98_000,
+            script: script1.clone(),
+        }]];
+        let block3_txids = [txid3_cb.clone(), txid3.clone()];
+        let block3_txs = [tx3_cb.clone(), tx3.clone()];
+        {
+            let mut batch = WriteBatch::default();
+            let input_tx_nums = fetch_input_tx_nums(&db, 5, |i| &block3_txids[i], &block3_txs)?;
+            utxo_writer.insert_block_txs(
+                &mut batch,
+                5,
+                |i| &block3_txids[i],
+                &block3_txs,
+                |tx_pos, input_idx| &spent3[tx_pos][input_idx],
+                &input_tx_nums,
+            )?;
+            tx_writer.insert_block_txs(
+                &mut batch,
+                &BlockTxs {
+                    txs: vec![
+                        make_tx_entry(txid3_cb.clone(), true),
+                        make_tx_entry(txid3.clone(), false),
+                    ],
+                    block_height: 3,
+                },
+            )?;
+            db.write_batch(batch)?;
+        }
+
+        // Neither crafted marker shape created a UTXO for the marker payload;
+        // the squatted marker-script coin is indexed with its true value
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?,
+            vec![UtxoEntry {
+                outpoint: OutpointEntry {
+                    tx_num: 6,
+                    out_idx: 2,
+                },
+                value: 1_234,
+                is_partial_script: false,
+            }]
+        );
+        assert_eq!(utxo_reader.utxos(P2PKH, &payload2)?, vec![UtxoEntry {
+            outpoint: OutpointEntry {
+                tx_num: 6,
+                out_idx: 1,
+            },
+            value: 97_000,
+            is_partial_script: false,
+        }]);
+        assert_eq!(
+            utxo_reader.utxos(P2PKH, &payload1)?,
+            vec![
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 1,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 3,
+                        out_idx: 0,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+                UtxoEntry {
+                    outpoint: OutpointEntry {
+                        tx_num: 5,
+                        out_idx: 1,
+                    },
+                    value: 260_000_000,
+                    is_partial_script: false,
+                },
+            ]
+        );
+
+        // Disconnect block 3: the exemption is symmetric, so the crafted
+        // marker outputs are also skipped on undo and the squatted coin is
+        // removed cleanly
+        {
+            let mut batch = WriteBatch::default();
+            utxo_writer.delete_block_txs(
+                &mut batch,
+                5,
+                |i| &block3_txids[i],
+                &block3_txs,
+                |tx_pos, input_idx| &spent3[tx_pos][input_idx],
+            )?;
+            tx_writer.delete_block_txs(&mut batch, 3)?;
+            db.write_batch(batch)?;
+        }
+        assert_eq!(utxo_reader.utxos(P2PKH, &SPLIT_MARKER_PKH)?, vec![]);
+        // payload2 is empty: tx1's script2 output was spent by tx2 in block 2
+        // and only returns when block 2 itself is disconnected below
         assert_eq!(utxo_reader.utxos(P2PKH, &payload2)?, vec![]);
         assert_eq!(
             utxo_reader.utxos(P2PKH, &payload1)?,

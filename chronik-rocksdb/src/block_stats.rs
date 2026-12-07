@@ -5,8 +5,8 @@ use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch};
 use zerocopy::{AsBytes, FromBytes, Unaligned, I64, U64};
 
 use crate::{
-    data::interpret, is_coinbase_tx, is_split_marker_output_with_coinbase, Block, BlockHeight,
-    BlockHeightZC, BlockTxs, Db, CF,
+    data::interpret, is_coinbase_tx, is_split_marker_tx_output, Block, BlockHeight, BlockHeightZC,
+    BlockTxs, Db, CF,
 };
 
 pub const CF_BLOCK_STATS: &str = "block_stats";
@@ -81,28 +81,25 @@ impl<'a> BlockStatsWriter<'a> {
         let mut sum_burned_sats = 0;
         for (tx_idx, tx) in txs.iter().enumerate() {
             let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
-            // Exclude the ADR 004 split marker (-2 sats) from satoshi sums so
-            // sum_normal_output_sats and implied fees stay accurate. num_outputs
-            // still counts all wire outputs (consistent with OP_RETURN outputs
-            // and the outputs returned in proto::Block).
+            // Exclude every ADR 004 split marker output (-2 sats and marker
+            // script, position-agnostic, like lotusd's coin rule in coins.cpp
+            // AddCoin) from satoshi sums so sum_normal_output_sats and implied
+            // fees stay accurate. num_outputs still counts all wire outputs
+            // (consistent with OP_RETURN outputs and the outputs returned in
+            // proto::Block).
             sum_burned_sats += tx
                 .outputs
                 .iter()
-                .enumerate()
-                .filter(|&(out_idx, output)| {
-                    !is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase)
-                        && output.script.is_opreturn()
+                .filter(|output| {
+                    !is_split_marker_tx_output(output) && output.script.is_opreturn()
                 })
-                .map(|(_, output)| output.value)
+                .map(|output| output.value)
                 .sum::<i64>();
             let tx_output_sats = tx
                 .outputs
                 .iter()
-                .enumerate()
-                .filter(|&(out_idx, _)| {
-                    !is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase)
-                })
-                .map(|(_, output)| output.value)
+                .filter(|output| !is_split_marker_tx_output(output))
+                .map(|output| output.value)
                 .sum::<i64>();
             if is_coinbase {
                 sum_coinbase_output_sats += tx_output_sats;
@@ -192,7 +189,7 @@ mod tests {
 
     use crate::{
         split_marker_tx_output, Block, BlockHeight, BlockStats, BlockStatsReader,
-        BlockStatsWriter, BlockTxs, Db, TxEntry,
+        BlockStatsWriter, BlockTxs, Db, TxEntry, SPLIT_MARKER_SCRIPT,
     };
 
     #[test]
@@ -216,6 +213,10 @@ mod tests {
                 ..Default::default()
             }],
             outputs: vec![
+                // Marker output in a NON-last position inside the coinbase:
+                // exempt from the satoshi sums like every other -2 marker
+                // output (lotusd's coin rule, ADR 004).
+                split_marker_tx_output(),
                 TxOutput {
                     value: 0,
                     script: Script::opreturn(&[b"coinbase"]),
@@ -267,7 +268,35 @@ mod tests {
             ],
             lock_time: 0,
         };
-        let txs = vec![coinbase, tx1, tx2];
+        // Third tx pins lotusd's coin rule (ADR 004) for crafted pre-gate
+        // shapes: a -2 marker-script output in a NON-last position is
+        // exempt from the sums, while a marker-script output with any other
+        // value (a squatted coin) counts as a normal output.
+        let tx3 = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([3; 32]),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                // Marker output in a NON-last position: excluded from sums.
+                split_marker_tx_output(),
+                TxOutput {
+                    value: 1_000,
+                    script: Script::opreturn(&[b"burn"]),
+                },
+                // Marker script with a non-(-2) value: counted normally.
+                TxOutput {
+                    value: 500,
+                    script: Script::from_slice(&SPLIT_MARKER_SCRIPT),
+                },
+            ],
+            lock_time: 0,
+        };
+        let txs = vec![coinbase, tx1, tx2, tx3];
         let spent_outputs = [
             vec![TxOutput {
                 value: 100_000,
@@ -275,6 +304,10 @@ mod tests {
             }],
             vec![TxOutput {
                 value: 50_000,
+                script: script1.clone(),
+            }],
+            vec![TxOutput {
+                value: 40_000,
                 script: script1,
             }],
         ];
@@ -311,6 +344,13 @@ mod tests {
                     is_coinbase: false,
                     ..Default::default()
                 },
+                TxEntry {
+                    txid: Sha256d::new([13; 32]),
+                    data_pos: 770,
+                    tx_size: 210,
+                    is_coinbase: false,
+                    ..Default::default()
+                },
             ],
         };
 
@@ -323,14 +363,14 @@ mod tests {
         assert_eq!(
             reader.by_height(1)?,
             Some(BlockStats {
-                block_size: 80 + 120 + 250 + 220,
-                num_txs: 3,
-                num_inputs: 3,
-                num_outputs: 7,
-                sum_input_sats: 150_000,
+                block_size: 80 + 120 + 250 + 220 + 210,
+                num_txs: 4,
+                num_inputs: 4,
+                num_outputs: 11,
+                sum_input_sats: 190_000,
                 sum_coinbase_output_sats: 260_000_000,
-                sum_normal_output_sats: 143_000,
-                sum_burned_sats: 5_000,
+                sum_normal_output_sats: 144_500,
+                sum_burned_sats: 6_000,
             })
         );
 

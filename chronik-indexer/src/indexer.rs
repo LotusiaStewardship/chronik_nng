@@ -10,8 +10,9 @@ use bitcoinsuite_core::{
 };
 use bitcoinsuite_error::{ErrorMeta, Result};
 use chronik_rocksdb::{
-    script_payloads, Block, BlockHeight, BlockTxs, IndexDb, IndexMemData, MempoolData,
-    MempoolSlpData, MempoolTxEntry, TransientBlockDataReader, TxEntry,
+    is_coinbase_tx, is_split_marker_output, is_split_marker_output_with_coinbase, script_payloads,
+    Block, BlockHeight, BlockTxs, IndexDb, IndexMemData, MempoolData, MempoolSlpData,
+    MempoolTxEntry, TransientBlockDataReader, TxEntry,
 };
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -48,8 +49,23 @@ pub enum SlpIndexerError {
         node_tip: Sha256d,
     },
     #[critical()]
-    #[error("Unexpected plugin message: {0:?}")]
-    UnexpectedPluginMessage(Message),
+    #[error("Unexpected plugin message: {0}")]
+    UnexpectedPluginMessage(String),
+}
+
+fn describe_plugin_message(msg: &Message) -> String {
+    match msg {
+        Message::UpdatedBlockTip(m) => format!("UpdatedBlockTip({:?})", m),
+        Message::TransactionAddedToMempool(m) => format!("TransactionAddedToMempool({:?})", m),
+        Message::TransactionRemovedFromMempool(m) => {
+            format!("TransactionRemovedFromMempool({:?})", m)
+        }
+        Message::BlockConnected(m) => format!("BlockConnected({:?})", m),
+        Message::BlockDisconnected(m) => format!("BlockDisconnected({:?})", m),
+        Message::ChainStateFlushed(m) => format!("ChainStateFlushed({:?})", m),
+        #[allow(unreachable_patterns)]
+        _ => "Other".to_string(),
+    }
 }
 
 impl SlpIndexer {
@@ -128,7 +144,12 @@ impl SlpIndexer {
                         self.handle_block(tip, block_connected.block)?;
                         return Ok(false);
                     }
-                    msg => return Err(SlpIndexerError::UnexpectedPluginMessage(msg).into()),
+                    msg => {
+                        return Err(SlpIndexerError::UnexpectedPluginMessage(
+                            describe_plugin_message(&msg),
+                        )
+                        .into())
+                    }
                 }
             }
         }
@@ -208,7 +229,11 @@ impl SlpIndexer {
                 );
                 self.handle_tx_removed_from_mempool(mempool_tx_removed.txid)?;
             }
-            msg => return Err(SlpIndexerError::UnexpectedPluginMessage(msg).into()),
+            msg => {
+                return Err(
+                    SlpIndexerError::UnexpectedPluginMessage(describe_plugin_message(&msg)).into(),
+                )
+            }
         }
         Ok(())
     }
@@ -393,7 +418,11 @@ impl SlpIndexer {
             spent_coins
                 .iter()
                 .map(|spent_output| &spent_output.tx_output.script),
-            tx.outputs.iter().map(|spent_output| &spent_output.script),
+            tx.outputs
+                .iter()
+                .enumerate()
+                .filter(|&(out_idx, _)| !is_split_marker_output(&tx, out_idx))
+                .map(|(_, output)| &output.script),
         );
         let entry = MempoolTxEntry {
             tx,
@@ -413,7 +442,12 @@ impl SlpIndexer {
                 tx.spent_coins
                     .iter()
                     .map(|spent_coin| &spent_coin.tx_output.script),
-                tx.tx.outputs.iter().map(|output| &output.script),
+                tx.tx
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(out_idx, _)| !is_split_marker_output(&tx.tx, out_idx))
+                    .map(|(_, output)| &output.script),
             );
         }
         self.db.remove_mempool_tx(&mut self.data, &txid)?;
@@ -450,7 +484,8 @@ impl SlpIndexer {
         } else {
             SubscribeBlockMessage::BlockDisconnected(block_hash)
         });
-        for (tx, block_tx) in txs.iter().zip(block_txs) {
+        for (tx_idx, (tx, block_tx)) in txs.iter().zip(block_txs).enumerate() {
+            let is_coinbase = tx_idx == 0 || is_coinbase_tx(tx);
             let spent_scripts = block_tx.tx.spent_coins.iter().flat_map(|spent_coins| {
                 spent_coins
                     .iter()
@@ -463,7 +498,13 @@ impl SlpIndexer {
                     false => SubscribeScriptMessage::Reorg(block_tx.tx.txid.clone()),
                 },
                 spent_scripts,
-                tx.outputs.iter().map(|output| &output.script),
+                tx.outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(out_idx, _)| {
+                        !is_split_marker_output_with_coinbase(tx, out_idx, is_coinbase)
+                    })
+                    .map(|(_, output)| &output.script),
             )
         }
     }
@@ -510,4 +551,116 @@ pub async fn run_transient_data_catchup(slp_indexer: &RwLock<SlpIndexer>) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoinsuite_bitcoind_nng::{BlockTx, Tx};
+    use bitcoinsuite_core::{OutPoint, Script, Sha256d, ShaRmd160, TxInput, TxOutput, UnhashedTx};
+    use chronik_rocksdb::{split_marker_tx_output, PayloadPrefix, ScriptPayload, SPLIT_MARKER_PKH};
+
+    use crate::{
+        subscribers::{SubscribeScriptMessage, Subscribers},
+        SlpIndexer,
+    };
+
+    #[test]
+    fn test_broadcast_block_msg_skips_split_marker() {
+        let mut subscribers = Subscribers::default();
+        let normal_pkh = [1u8; 20];
+        let mut normal_rx = subscribers.subscribe_to_script(&ScriptPayload {
+            payload_prefix: PayloadPrefix::P2PKH,
+            payload_data: normal_pkh.to_vec(),
+        });
+        let mut marker_rx = subscribers.subscribe_to_script(&ScriptPayload {
+            payload_prefix: PayloadPrefix::P2PKH,
+            payload_data: SPLIT_MARKER_PKH.to_vec(),
+        });
+
+        let coinbase_txid = Sha256d::new([1; 32]);
+        let coinbase = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([0; 32]),
+                    out_idx: 0xffff_ffff,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![TxOutput {
+                value: 260_000_000,
+                script: Script::p2pkh(&ShaRmd160::new([9; 20])),
+            }],
+            lock_time: 0,
+        };
+
+        let marker_txid = Sha256d::new([2; 32]);
+        let marker_tx = UnhashedTx {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: Sha256d::new([3; 32]),
+                    out_idx: 0,
+                },
+                ..Default::default()
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 50_000,
+                    script: Script::p2pkh(&ShaRmd160::new(normal_pkh)),
+                },
+                split_marker_tx_output(),
+            ],
+            lock_time: 0,
+        };
+
+        let block_txs = vec![
+            BlockTx {
+                tx: Tx {
+                    txid: coinbase_txid,
+                    raw: vec![],
+                    spent_coins: None,
+                },
+                data_pos: 0,
+                undo_pos: 0,
+                undo_size: 0,
+            },
+            BlockTx {
+                tx: Tx {
+                    txid: marker_txid.clone(),
+                    raw: vec![],
+                    spent_coins: Some(vec![]),
+                },
+                data_pos: 0,
+                undo_pos: 0,
+                undo_size: 0,
+            },
+        ];
+
+        SlpIndexer::broadcast_block_msg(
+            &mut subscribers,
+            Sha256d::new([4; 32]),
+            &[coinbase.clone(), marker_tx.clone()],
+            &block_txs,
+            true,
+        );
+        assert_eq!(
+            normal_rx.try_recv().unwrap(),
+            SubscribeScriptMessage::Confirmed(marker_txid.clone())
+        );
+        assert!(marker_rx.try_recv().is_err());
+
+        SlpIndexer::broadcast_block_msg(
+            &mut subscribers,
+            Sha256d::new([4; 32]),
+            &[coinbase, marker_tx],
+            &block_txs,
+            false,
+        );
+        assert_eq!(
+            normal_rx.try_recv().unwrap(),
+            SubscribeScriptMessage::Reorg(marker_txid)
+        );
+        assert!(marker_rx.try_recv().is_err());
+    }
 }

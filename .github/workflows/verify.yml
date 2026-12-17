@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # ubuntu-22.04: the libclang 15 pin below needs the jammy archive (noble
+    # carries no clang-15 package). jammy's default gcc-11/12 is known-good
+    # for these 2022-era native crates; the gcc-13 pin is a host constraint,
+    # not a runner one.
+    runs-on: ubuntu-22.04
     steps:
       - name: Check out
         env:
@@ -39,8 +43,8 @@ jobs:
         # cmake as this tree's prerequisites. protobuf-compiler is required by
         # prost-build (chronik-http, chronik-rocksdb); libclang by
         # librocksdb-sys and bindgen; cmake by librocksdb-sys and nng-sys;
-        # libssl-dev and pkg-config by openssl-sys. gcc-13/g++-13 pin the
-        # known-good C/C++ compilers for the bundled native builds.
+        # libssl-dev and pkg-config by openssl-sys. The runner default
+        # gcc-11/12 is known-good for these 2022-era native crates.
         # libclang is pinned to 15: librocksdb-sys 6.20.3 drives bindgen
         # 0.59.2, and LLVM 16+ changed the spelling of unnamed types, which
         # makes bindgen emit an identifier proc-macro2 rejects
@@ -48,11 +52,9 @@ jobs:
         # crate's bindgen is upgraded — a Cargo change outside this workflow.
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential gcc-13 g++-13 libssl-dev pkg-config cmake protobuf-compiler clang-15 libclang-15-dev
+          sudo apt-get install -y build-essential libssl-dev pkg-config cmake protobuf-compiler clang-15 libclang-15-dev
       - name: Build workspace and tests
         env:
-          CC: gcc-13
-          CXX: g++-13
           CARGO_BUILD_JOBS: 2
           LIBCLANG_PATH: /usr/lib/llvm-15/lib
         # Tests are compiled but not run: the integration tests spawn

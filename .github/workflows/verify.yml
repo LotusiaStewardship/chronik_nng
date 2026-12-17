@@ -61,5 +61,6 @@ jobs:
         # bitcoind/lotusd binaries located via BITCOINSUITE_BIN_DIR, which CI
         # does not provision yet. --no-run still type-checks the full test
         # surface. The bitcoinsuite sibling is fetched at master, the tree's
-        # only recorded sibling state.
-        run: cargo test --workspace --no-run
+        # only recorded sibling state. make verify is the one definition of
+        # green (RB003): the same command contributors run locally.
+        run: make verify

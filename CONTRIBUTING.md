@@ -10,7 +10,7 @@ client in `ts/chronik-client`.
 - Rust: the workspace pins its toolchain in `rust-toolchain.toml`; rustup
   picks it up automatically inside this directory.
 - Sibling repository: every workspace member resolves its `bitcoinsuite-*`
-  dependencies by relative path (`../../bitcoinsuite/...`). Clone
+  dependencies by relative path (../../bitcoinsuite/<crate>). Clone
   <https://github.com/LotusiaStewardship/bitcoinsuite> next to this
   repository so the paths resolve, exactly as described in `README.md`.
 - Build prerequisites (Debian/Ubuntu):
@@ -25,7 +25,7 @@ The CI gate in `.github/workflows/verify.yml` is the contract; it checks out
 the bitcoinsuite sibling and runs:
 
 ```sh
-cargo test --workspace --no-run
+make verify
 ```
 
 CI compiles the workspace and its tests but does not execute them: the
@@ -34,8 +34,9 @@ CI does not provision yet. Locally, with XEC/XPI node binaries available,
 point `BITCOINSUITE_BIN_DIR` at their folder and run `cargo test --workspace`
 (the bitcoinsuite sibling documents the binary fetch layout).
 
-For the TypeScript client: `npm run build` type-checks and emits `dist/`;
-`npm test` runs the mocha suite, whose live-data tests contact a third-party
+For the TypeScript client (in ts/chronik-client): npm run build
+type-checks and emits dist/;
+npm test runs the mocha suite, whose live-data tests contact a third-party
 endpoint and need that endpoint reachable.
 
 ## Branches and commits

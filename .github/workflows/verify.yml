@@ -37,18 +37,24 @@ jobs:
       - name: Install build prerequisites
         # README.md lists build-essential, libssl-dev, pkg-config, clang, and
         # cmake as this tree's prerequisites. protobuf-compiler is required by
-        # prost-build (chronik-http, chronik-rocksdb); clang and libclang-dev
-        # by librocksdb-sys and bindgen; cmake by librocksdb-sys and nng-sys;
+        # prost-build (chronik-http, chronik-rocksdb); libclang by
+        # librocksdb-sys and bindgen; cmake by librocksdb-sys and nng-sys;
         # libssl-dev and pkg-config by openssl-sys. gcc-13/g++-13 pin the
         # known-good C/C++ compilers for the bundled native builds.
+        # libclang is pinned to 15: librocksdb-sys 6.20.3 drives bindgen
+        # 0.59.2, and LLVM 16+ changed the spelling of unnamed types, which
+        # makes bindgen emit an identifier proc-macro2 rejects
+        # (rust-lang/rust-bindgen#2488). Pinning libclang 15 lasts until the
+        # crate's bindgen is upgraded — a Cargo change outside this workflow.
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential gcc-13 g++-13 libssl-dev pkg-config cmake protobuf-compiler clang libclang-dev
+          sudo apt-get install -y build-essential gcc-13 g++-13 libssl-dev pkg-config cmake protobuf-compiler clang-15 libclang-15-dev
       - name: Build workspace and tests
         env:
           CC: gcc-13
           CXX: g++-13
           CARGO_BUILD_JOBS: 2
+          LIBCLANG_PATH: /usr/lib/llvm-15/lib
         # Tests are compiled but not run: the integration tests spawn
         # bitcoind/lotusd binaries located via BITCOINSUITE_BIN_DIR, which CI
         # does not provision yet. --no-run still type-checks the full test

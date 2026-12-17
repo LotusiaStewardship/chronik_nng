@@ -1,0 +1,66 @@
+name: verify
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # ubuntu-22.04: the libclang 15 pin below needs the jammy archive (noble
+    # carries no clang-15 package). jammy's default gcc-11/12 is known-good
+    # for these 2022-era native crates; the gcc-13 pin is a host constraint,
+    # not a runner one.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - name: Check out bitcoinsuite sibling
+        run: |
+          # Workspace manifests reference bitcoinsuite crates by relative
+          # path (../../bitcoinsuite/<crate>), so a sibling checkout is
+          # required, mirroring the build layout described in README.md.
+          git clone --depth 1 https://github.com/LotusiaStewardship/bitcoinsuite.git "$(dirname "${GITHUB_WORKSPACE}")/bitcoinsuite"
+      - name: Ensure Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          if [ -z "${channel}" ]; then
+            echo "Could not determine channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Install build prerequisites
+        # README.md lists build-essential, libssl-dev, pkg-config, clang, and
+        # cmake as this tree's prerequisites. protobuf-compiler is required by
+        # prost-build (chronik-http, chronik-rocksdb); libclang by
+        # librocksdb-sys and bindgen; cmake by librocksdb-sys and nng-sys;
+        # libssl-dev and pkg-config by openssl-sys. The runner default
+        # gcc-11/12 is known-good for these 2022-era native crates.
+        # libclang is pinned to 15: librocksdb-sys 6.20.3 drives bindgen
+        # 0.59.2, and LLVM 16+ changed the spelling of unnamed types, which
+        # makes bindgen emit an identifier proc-macro2 rejects
+        # (rust-lang/rust-bindgen#2488). Pinning libclang 15 lasts until the
+        # crate's bindgen is upgraded — a Cargo change outside this workflow.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev pkg-config cmake protobuf-compiler clang-15 libclang-15-dev
+      - name: Build workspace and tests
+        env:
+          CARGO_BUILD_JOBS: 2
+          LIBCLANG_PATH: /usr/lib/llvm-15/lib
+        # Tests are compiled but not run: the integration tests spawn
+        # bitcoind/lotusd binaries located via BITCOINSUITE_BIN_DIR, which CI
+        # does not provision yet. --no-run still type-checks the full test
+        # surface. The bitcoinsuite sibling is fetched at master, the tree's
+        # only recorded sibling state. make verify is the one definition of
+        # green (RB003): the same command contributors run locally.
+        run: make verify

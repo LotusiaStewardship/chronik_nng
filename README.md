@@ -33,11 +33,11 @@ On a clean Ubuntu 20.04.3 LTS, the following packages would have to be installed
 `sudo apt-get install build-essential libssl-dev pkg-config clang cmake git`
 
 1. Install [Rust](https://www.rust-lang.org/tools/install)
-3. Clone this repository `chronik` into a folder
-4. Also clone the `bitcoinsuite` repository into the same folder: https://github.com/LogosFoundation/bitcoinsuite
-5. `cd` into `chronik/chronik-exe` and run `cargo build --release` (will take a while). You might need to install some required libraries.
-6. Compiled binary will be in `chronik/target/release/chronik-exe`. Copy it to a convenient location.
-7. It is recommended to run `cargo clean` in both `bitcoinsuite` and `chronik` afterwards (will delete `chronik-exe` executable), as compilation artifacts can take up a lot of space.
+3. Clone this repository into a folder
+4. Also clone the `bitcoinsuite` repository into the same folder: https://github.com/LotusiaStewardship/bitcoinsuite
+5. `cd` into `chronik-exe` and run `cargo build --release` (will take a while). You might need to install some required libraries.
+6. Compiled binary will be in target/release/chronik-exe. Copy it to a convenient location.
+7. It is recommended to run `cargo clean` in both repositories afterwards (will delete the chronik-exe executable), as compilation artifacts can take up a lot of space.
 
 ## Building eCash node with NNG
 In order to run Chronik on eCash, you need a modified Bitcoin ABC node (which supports the NNG interface).

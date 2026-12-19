@@ -41,8 +41,19 @@ endpoint and need that endpoint reachable.
 
 ## Branches and commits
 
-- Branch from `master` as `<owner>/dev-<summary>`.
+- Branch from `master`; the Multica runtime creates the card branch as
+  `agent/<agent>/<issue-key>`.
 - Conventional commit titles with a crate scope, e.g.
   `feat(chronik-rocksdb): ...`, `fix(chronik-indexer): ...`, `docs: ...`,
   `ci: ...`. One logical change per PR.
 - CI must be green on the PR before merge.
+
+## Pull requests
+
+- Push the card branch and open a PR into its target base: the feature branch
+  when one exists, otherwise the default branch. The PR title carries the card
+  key (`LOTU-12: <summary>`).
+- PR CI must be green at the reviewed head; the review gate and the readiness
+  check must pass before the owner reviews.
+- The owner reviews and merges. Never push the default branch, merge, rebase a
+  pushed branch, or force-push.
